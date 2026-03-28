@@ -5,12 +5,12 @@
  * Tab action buttons (add, refresh) render in the tab bar header.
  */
 
-import { useState, useCallback, lazy, Suspense } from 'react';
+import { useState, useCallback, lazy, Suspense, useEffect } from 'react';
 import { WorkspaceTabs, type TabId } from './WorkspaceTabs';
-import { CronsTab, ConfigTab, SkillsTab } from './tabs';
+import { AOMonitorTab, CronsTab, ConfigTab, SkillsTab, OpenVikingTab } from './tabs';
 import { useCrons } from './hooks/useCrons';
 import { KanbanQuickView } from '@/features/kanban';
-import { getWorkspaceStorageKey } from './workspaceScope';
+import { getWorkspaceStorageKey, isAoAgent } from './workspaceScope';
 import type { Memory } from '@/types';
 
 const MemoryList = lazy(() => import('@/features/dashboard/MemoryList').then(m => ({ default: m.MemoryList })));
@@ -88,15 +88,38 @@ function ConfigWithSkills({ agentId }: ConfigWithSkillsProps) {
 }
 
 const STORAGE_KEY = 'nerve-workspace-tab';
+const VALID_TABS: TabId[] = ['memory', 'ao', 'viking', 'crons', 'config', 'kanban'];
 
-function getInitialTab(): TabId {
+function isValidTab(value: string | null): value is TabId {
+  return value !== null && VALID_TABS.includes(value as TabId);
+}
+
+function getDefaultTab(agentId: string): TabId {
+  return isAoAgent(agentId) ? 'ao' : 'memory';
+}
+
+function getInitialTab(agentId: string): TabId {
   try {
-    const stored = localStorage.getItem(STORAGE_KEY);
-    if (stored && ['memory', 'crons', 'config', 'kanban'].includes(stored)) {
-      return stored as TabId;
+    const scoped = localStorage.getItem(getWorkspaceStorageKey('tab', agentId));
+    if (isValidTab(scoped)) {
+      return scoped;
+    }
+
+    const legacy = localStorage.getItem(STORAGE_KEY);
+    if (isValidTab(legacy)) {
+      return legacy;
     }
   } catch { /* ignore */ }
-  return 'memory';
+  return getDefaultTab(agentId);
+}
+
+function persistTab(tab: TabId, agentId: string) {
+  try {
+    localStorage.setItem(STORAGE_KEY, tab);
+    localStorage.setItem(getWorkspaceStorageKey('tab', agentId), tab);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 interface WorkspacePanelProps {
@@ -124,10 +147,20 @@ export function WorkspacePanel({
   onOpenBoard,
   onOpenTask,
 }: WorkspacePanelProps) {
-  const [activeTab, setActiveTab] = useState<TabId>(getInitialTab);
+  const [activeTab, setActiveTab] = useState<TabId>(() => getInitialTab(workspaceAgentId));
   const { activeCount } = useCrons();
 
   const [visitedTabs, setVisitedTabs] = useState<Set<TabId>>(() => new Set([activeTab]));
+
+  useEffect(() => {
+    const nextTab = getInitialTab(workspaceAgentId);
+    setActiveTab((current) => (current === nextTab ? current : nextTab));
+    setVisitedTabs((current) => (
+      current.size === 1 && current.has(nextTab)
+        ? current
+        : new Set([nextTab])
+    ));
+  }, [workspaceAgentId]);
 
   const handleTabChange = useCallback((tab: TabId) => {
     setActiveTab(tab);
@@ -137,10 +170,8 @@ export function WorkspacePanel({
       next.add(tab);
       return next;
     });
-    try {
-      localStorage.setItem(STORAGE_KEY, tab);
-    } catch { /* ignore */ }
-  }, []);
+    persistTab(tab, workspaceAgentId);
+  }, [workspaceAgentId]);
 
   return (
     <div className={compact ? 'h-[70vh] max-h-[70vh] flex flex-col min-h-0' : 'h-full flex flex-col min-h-0'}>
@@ -165,6 +196,16 @@ export function WorkspacePanel({
                 compact={compact}
               />
             </Suspense>
+          )}
+        </div>
+        <div className={activeTab === 'ao' ? 'h-full' : 'hidden'} hidden={activeTab !== 'ao'} role="tabpanel" id="workspace-tabpanel-ao" aria-labelledby="workspace-tab-ao">
+          {visitedTabs.has('ao') && (
+            <AOMonitorTab agentId={workspaceAgentId} compact={compact} />
+          )}
+        </div>
+        <div className={activeTab === 'viking' ? 'h-full' : 'hidden'} hidden={activeTab !== 'viking'} role="tabpanel" id="workspace-tabpanel-viking" aria-labelledby="workspace-tab-viking">
+          {visitedTabs.has('viking') && (
+            <OpenVikingTab agentId={workspaceAgentId} compact={compact} />
           )}
         </div>
         <div className={activeTab === 'crons' ? 'h-full' : 'hidden'} hidden={activeTab !== 'crons'} role="tabpanel" id="workspace-tabpanel-crons" aria-labelledby="workspace-tab-crons">

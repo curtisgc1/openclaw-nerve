@@ -11,6 +11,7 @@
  */
 
 import { Hono } from 'hono';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -79,6 +80,14 @@ const app = new Hono();
 
 const GATEWAY_RUN_TIMEOUT_MS = 60_000;
 const MANUAL_CRON_RUNS_DIR = join(config.home, '.openclaw', 'cron', 'nerve-manual-runs');
+const OPENCLAW_CRON_DIR = join(config.home, '.openclaw', 'cron');
+const OPENCLAW_CRON_JOBS_FILE = join(OPENCLAW_CRON_DIR, 'jobs.json');
+const OPENCLAW_CRON_RUNS_DIR = join(OPENCLAW_CRON_DIR, 'runs');
+
+interface LocalCronStore {
+  version: number;
+  jobs: Record<string, unknown>[];
+}
 
 interface ManualCronRunEntry {
   ts: number;
@@ -91,6 +100,96 @@ interface ManualCronRunEntry {
   childSessionKey?: string;
   runId?: string;
   manual: true;
+}
+
+function isCronToolUnavailable(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes('Tool not available: cron');
+}
+
+async function readLocalCronStore(): Promise<LocalCronStore> {
+  try {
+    const raw = await fs.readFile(OPENCLAW_CRON_JOBS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<LocalCronStore>;
+    return {
+      version: typeof parsed.version === 'number' ? parsed.version : 1,
+      jobs: Array.isArray(parsed.jobs) ? parsed.jobs : [],
+    };
+  } catch {
+    return { version: 1, jobs: [] };
+  }
+}
+
+async function writeLocalCronStore(store: LocalCronStore): Promise<void> {
+  await fs.mkdir(OPENCLAW_CRON_DIR, { recursive: true });
+  await fs.writeFile(OPENCLAW_CRON_JOBS_FILE, `${JSON.stringify(store, null, 2)}\n`, 'utf8');
+}
+
+function buildLocalCronListResult(jobs: Record<string, unknown>[]): Record<string, unknown> {
+  return {
+    jobs,
+    details: { jobs },
+  };
+}
+
+async function listLocalCronJobs(): Promise<Record<string, unknown>[]> {
+  const store = await readLocalCronStore();
+  return store.jobs;
+}
+
+async function updateLocalCronJob(
+  jobId: string,
+  updater: (job: Record<string, unknown>) => Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const store = await readLocalCronStore();
+  const index = store.jobs.findIndex((job) => String(job.id || job.jobId || '') === jobId);
+  if (index < 0) {
+    throw new Error(`Cron job not found: ${jobId}`);
+  }
+
+  const current = store.jobs[index];
+  const updated = updater(current);
+  store.jobs[index] = updated;
+  await writeLocalCronStore(store);
+  return updated;
+}
+
+async function removeLocalCronJob(jobId: string): Promise<{ removed: boolean; jobId: string }> {
+  const store = await readLocalCronStore();
+  const nextJobs = store.jobs.filter((job) => String(job.id || job.jobId || '') !== jobId);
+  if (nextJobs.length === store.jobs.length) {
+    throw new Error(`Cron job not found: ${jobId}`);
+  }
+  await writeLocalCronStore({ ...store, jobs: nextJobs });
+  return { removed: true, jobId };
+}
+
+async function addLocalCronJob(job: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const store = await readLocalCronStore();
+  const now = Date.now();
+  const newJob: Record<string, unknown> = {
+    id: typeof job.id === 'string' && job.id.trim() ? job.id : crypto.randomUUID(),
+    createdAtMs: now,
+    updatedAtMs: now,
+    enabled: true,
+    ...job,
+  };
+  store.jobs.push(newJob);
+  await writeLocalCronStore(store);
+  return newJob;
+}
+
+async function readLocalCronRunEntries(jobId: string): Promise<Record<string, unknown>[]> {
+  try {
+    const raw = await fs.readFile(join(OPENCLAW_CRON_RUNS_DIR, `${jobId}.jsonl`), 'utf8');
+    return raw
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+  } catch {
+    return [];
+  }
 }
 
 function getCronJobsFromResult(result: unknown): Record<string, unknown>[] {
@@ -223,6 +322,18 @@ async function getGatewayCronRunEntries(jobId: string): Promise<Record<string, u
   }
 }
 
+async function listCronJobsWithFallback(): Promise<unknown> {
+  try {
+    return await invokeGatewayTool('cron', {
+      action: 'list',
+      includeDisabled: true,
+    });
+  } catch (err) {
+    if (!isCronToolUnavailable(err)) throw err;
+    return buildLocalCronListResult(await listLocalCronJobs());
+  }
+}
+
 function deriveAgentIdFromSessionKey(sessionKey?: string): string | undefined {
   if (!sessionKey) return undefined;
   const match = sessionKey.match(/^agent:([^:]+):/);
@@ -253,10 +364,7 @@ function buildCronSpawnLabel(job: Record<string, unknown>): string {
 
 app.get('/api/crons', rateLimitGeneral, async (c) => {
   try {
-    const result = await invokeGatewayTool('cron', {
-      action: 'list',
-      includeDisabled: true,
-    });
+    const result = await listCronJobsWithFallback();
     const jobs = getCronJobsFromResult(result);
     const mergedJobs = jobs.length > 0 ? await mergeManualRunStateIntoJobs(jobs) : jobs;
     return c.json({ ok: true, result: replaceCronJobsInResult(result, mergedJobs) });
@@ -273,10 +381,16 @@ app.post('/api/crons', rateLimitGeneral, async (c) => {
     if (!parsed.success) return c.json({ ok: false, error: parsed.error.issues[0]?.message || 'Invalid body' }, 400);
     const body = parsed.data;
     const normalizedJob = normalizeCronTarget(body.job);
-    const result = await invokeGatewayTool('cron', {
-      action: 'add',
-      job: normalizedJob,
-    });
+    let result: unknown;
+    try {
+      result = await invokeGatewayTool('cron', {
+        action: 'add',
+        job: normalizedJob,
+      });
+    } catch (err) {
+      if (!isCronToolUnavailable(err)) throw err;
+      result = { job: await addLocalCronJob(normalizedJob) };
+    }
     return c.json({ ok: true, result });
   } catch (err) {
     console.error('[crons] add error:', (err as Error).message);
@@ -292,11 +406,23 @@ app.patch('/api/crons/:id', rateLimitGeneral, async (c) => {
     if (!parsed.success) return c.json({ ok: false, error: parsed.error.issues[0]?.message || 'Invalid body' }, 400);
     const body = parsed.data;
     const normalizedPatch = normalizeCronTarget(body.patch);
-    const result = await invokeGatewayTool('cron', {
-      action: 'update',
-      jobId: id,
-      patch: normalizedPatch,
-    });
+    let result: unknown;
+    try {
+      result = await invokeGatewayTool('cron', {
+        action: 'update',
+        jobId: id,
+        patch: normalizedPatch,
+      });
+    } catch (err) {
+      if (!isCronToolUnavailable(err)) throw err;
+      result = {
+        job: await updateLocalCronJob(id, (job) => ({
+          ...job,
+          ...normalizedPatch,
+          updatedAtMs: Date.now(),
+        })),
+      };
+    }
     return c.json({ ok: true, result });
   } catch (err) {
     console.error('[crons] update error:', (err as Error).message);
@@ -307,10 +433,16 @@ app.patch('/api/crons/:id', rateLimitGeneral, async (c) => {
 app.delete('/api/crons/:id', rateLimitGeneral, async (c) => {
   const id = c.req.param('id');
   try {
-    const result = await invokeGatewayTool('cron', {
-      action: 'remove',
-      jobId: id,
-    });
+    let result: unknown;
+    try {
+      result = await invokeGatewayTool('cron', {
+        action: 'remove',
+        jobId: id,
+      });
+    } catch (err) {
+      if (!isCronToolUnavailable(err)) throw err;
+      result = await removeLocalCronJob(id);
+    }
     return c.json({ ok: true, result });
   } catch (err) {
     console.error('[crons] remove error:', (err as Error).message);
@@ -323,11 +455,23 @@ app.post('/api/crons/:id/toggle', rateLimitGeneral, async (c) => {
   // Get current state first, then flip
   try {
     const body = await c.req.json<{ enabled: boolean }>().catch(() => ({ enabled: true }));
-    const result = await invokeGatewayTool('cron', {
-      action: 'update',
-      jobId: id,
-      patch: { enabled: body.enabled },
-    });
+    let result: unknown;
+    try {
+      result = await invokeGatewayTool('cron', {
+        action: 'update',
+        jobId: id,
+        patch: { enabled: body.enabled },
+      });
+    } catch (err) {
+      if (!isCronToolUnavailable(err)) throw err;
+      result = {
+        job: await updateLocalCronJob(id, (job) => ({
+          ...job,
+          enabled: body.enabled,
+          updatedAtMs: Date.now(),
+        })),
+      };
+    }
     return c.json({ ok: true, result });
   } catch (err) {
     console.error('[crons] toggle error:', (err as Error).message);
@@ -338,10 +482,7 @@ app.post('/api/crons/:id/toggle', rateLimitGeneral, async (c) => {
 app.post('/api/crons/:id/run', rateLimitGeneral, async (c) => {
   const id = c.req.param('id');
   try {
-    const listResult = await invokeGatewayTool('cron', {
-      action: 'list',
-      includeDisabled: true,
-    }, GATEWAY_RUN_TIMEOUT_MS) as Record<string, unknown>;
+    const listResult = await listCronJobsWithFallback() as Record<string, unknown>;
     const jobs = getCronJobsFromResult(listResult);
     const job = jobs.find((entry) => (entry.id || entry.jobId) === id);
 
@@ -386,10 +527,16 @@ app.post('/api/crons/:id/run', rateLimitGeneral, async (c) => {
       return c.json({ ok: true, result });
     }
 
-    const result = await invokeGatewayTool('cron', {
-      action: 'run',
-      jobId: id,
-    }, GATEWAY_RUN_TIMEOUT_MS);
+    let result: unknown;
+    try {
+      result = await invokeGatewayTool('cron', {
+        action: 'run',
+        jobId: id,
+      }, GATEWAY_RUN_TIMEOUT_MS);
+    } catch (err) {
+      if (!isCronToolUnavailable(err)) throw err;
+      throw new Error('Cron tool unavailable and this job cannot be manually run from Nerve yet.');
+    }
     return c.json({ ok: true, result });
   } catch (err) {
     console.error('[crons] run error:', (err as Error).message);
@@ -401,8 +548,9 @@ app.get('/api/crons/:id/runs', rateLimitGeneral, async (c) => {
   const id = c.req.param('id');
   try {
     const gatewayEntries = await getGatewayCronRunEntries(id);
+    const localEntries = await readLocalCronRunEntries(id);
     const manualEntries = await readManualCronRunEntries(id);
-    const entries = sortCronRunEntries([...gatewayEntries, ...manualEntries]).slice(0, 10);
+    const entries = sortCronRunEntries([...gatewayEntries, ...localEntries, ...manualEntries]).slice(0, 10);
     return c.json({
       ok: true,
       result: {

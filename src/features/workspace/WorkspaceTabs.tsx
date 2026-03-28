@@ -4,9 +4,9 @@
  */
 
 import { useCallback } from 'react';
-import { Brain, Clock, Settings, Columns3, type LucideIcon } from 'lucide-react';
+import { Brain, Clock, Settings, Columns3, DatabaseZap, Radar, type LucideIcon } from 'lucide-react';
 
-export type TabId = 'memory' | 'crons' | 'config' | 'kanban';
+export type TabId = 'memory' | 'ao' | 'crons' | 'config' | 'kanban' | 'viking';
 
 interface Tab {
   id: TabId;
@@ -16,6 +16,8 @@ interface Tab {
 
 const TABS: Tab[] = [
   { id: 'memory', label: 'Memory', icon: Brain },
+  { id: 'ao', label: 'AO', icon: Radar },
+  { id: 'viking', label: 'Viking', icon: DatabaseZap },
   { id: 'crons', label: 'Crons', icon: Clock },
   { id: 'kanban', label: 'Tasks', icon: Columns3 },
   { id: 'config', label: 'Config', icon: Settings },

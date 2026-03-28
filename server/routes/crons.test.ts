@@ -136,7 +136,7 @@ describe('cron routes', () => {
     expect(invokeGatewayTool).toHaveBeenCalledWith('cron', {
       action: 'list',
       includeDisabled: true,
-    }, 60000);
+    });
     expect(invokeGatewayTool).toHaveBeenCalledWith('sessions_spawn', {
       task: 'say hello',
       mode: 'run',
@@ -317,5 +317,82 @@ describe('cron routes', () => {
     expect(data.ok).toBe(true);
     expect(data.result.entries).toHaveLength(1);
     expect(data.result.entries[0]?.summary).toBe('Manual run started in a separate cron session.');
+  });
+
+  it('falls back to local cron store when the gateway cron tool is unavailable', async () => {
+    const { app, invokeGatewayTool, tempHome } = await buildApp();
+    invokeGatewayTool.mockImplementation(async (tool: string) => {
+      if (tool === 'cron') {
+        throw new Error('Gateway tool invoke failed: 404 {"ok":false,"error":{"type":"not_found","message":"Tool not available: cron"}}');
+      }
+      return { ok: true };
+    });
+
+    await fs.mkdir(join(tempHome, '.openclaw', 'cron'), { recursive: true });
+    await fs.writeFile(
+      join(tempHome, '.openclaw', 'cron', 'jobs.json'),
+      JSON.stringify({
+        version: 1,
+        jobs: [{
+          id: 'job-local',
+          name: 'local cron',
+          enabled: true,
+          schedule: { kind: 'cron', expr: '*/15 * * * *', tz: 'America/Los_Angeles' },
+          payload: { kind: 'agentTurn', message: 'hello from local cron' },
+          state: { lastRunAtMs: 2000 },
+        }],
+      }, null, 2),
+      'utf8',
+    );
+
+    const res = await app.request('/api/crons');
+    const data = await res.json() as {
+      ok: boolean;
+      result: { jobs?: Array<{ id?: string; name?: string }> };
+    };
+
+    expect(res.status).toBe(200);
+    expect(data.ok).toBe(true);
+    expect(data.result.jobs?.[0]?.id).toBe('job-local');
+    expect(data.result.jobs?.[0]?.name).toBe('local cron');
+  });
+
+  it('updates local cron state when toggling and the gateway cron tool is unavailable', async () => {
+    const { app, invokeGatewayTool, tempHome } = await buildApp();
+    invokeGatewayTool.mockImplementation(async (tool: string) => {
+      if (tool === 'cron') {
+        throw new Error('Gateway tool invoke failed: 404 {"ok":false,"error":{"type":"not_found","message":"Tool not available: cron"}}');
+      }
+      return { ok: true };
+    });
+
+    await fs.mkdir(join(tempHome, '.openclaw', 'cron'), { recursive: true });
+    await fs.writeFile(
+      join(tempHome, '.openclaw', 'cron', 'jobs.json'),
+      JSON.stringify({
+        version: 1,
+        jobs: [{
+          id: 'job-local',
+          name: 'local cron',
+          enabled: true,
+          payload: { kind: 'agentTurn', message: 'hello from local cron' },
+        }],
+      }, null, 2),
+      'utf8',
+    );
+
+    const res = await app.request('/api/crons/job-local/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: false }),
+    });
+    const data = await res.json() as { ok: boolean };
+
+    expect(res.status).toBe(200);
+    expect(data.ok).toBe(true);
+    const persisted = JSON.parse(await fs.readFile(join(tempHome, '.openclaw', 'cron', 'jobs.json'), 'utf8')) as {
+      jobs: Array<{ id: string; enabled: boolean }>;
+    };
+    expect(persisted.jobs.find((job) => job.id === 'job-local')?.enabled).toBe(false);
   });
 });
