@@ -8,6 +8,7 @@ const execFileAsync = promisify(execFile);
 const DEFAULT_AO_BASE_URL = process.env.AO_MONITOR_BASE_URL || 'http://127.0.0.1:8090';
 const DEFAULT_TRADES_DB_PATH = process.env.AO_MONITOR_TRADES_DB
   || '/Users/Shared/curtis/curtis-stack/trader-curtis/data/trades.db';
+const AO_V2_STAGE_IDS = new Set(['ao-scout', 'ao-research', 'ao-backtest', 'ao-judge']);
 
 export interface AoMonitorRuntimeStatus {
   key: string;
@@ -297,7 +298,9 @@ export async function getAoMonitor(agentId?: string) {
   const dashboard = dashboardResult.data;
   const strategyResearchStatus = strategyResult.data || dashboard?.strategy_research_status || null;
   const tmux = dashboard?.tmux || fallbackTmux;
-  const expectedWorkers = Object.keys(tmux.expected_workers || {});
+  const expectedWorkers = AO_V2_STAGE_IDS.has(agentId || '')
+    ? []
+    : Object.keys(tmux.expected_workers || {});
   const sessionNames = new Set((tmux.sessions || []).map((session) => session.session_name).filter(Boolean));
   const missingExpectedWorkers = expectedWorkers.filter((name) => !sessionNames.has(name));
 

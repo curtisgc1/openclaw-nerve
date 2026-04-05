@@ -13,6 +13,10 @@ const AO_AGENT_IDS = new Set([
   'final-judge',
   'strategy-research',
   'pipeline_d_bookmarks',
+  'ao-scout',
+  'ao-research',
+  'ao-backtest',
+  'ao-judge',
 ]);
 
 export function getWorkspaceAgentId(sessionKey: string): string {
